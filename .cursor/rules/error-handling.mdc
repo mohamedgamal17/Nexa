@@ -1,0 +1,116 @@
+---
+description: Result<T>, NexaException types, and ProblemDetails HTTP mapping
+globs: "**/*.cs"
+alwaysApply: true
+---
+
+# Error Handling
+
+## Purpose
+
+Ensure application failures flow through **`Result<T>`** and **`NexaException`** derivatives, mapped to HTTP by **`EndpointResultsExtensions`**—not ad-hoc status codes or uncaught business exceptions.
+
+## Repository-specific standards
+
+### Result carrier
+
+```csharp
+// src/Libraries/Nexa.BuildingBlocks.Domain/Results/Result.cs
+public class Result<T> {
+    public static implicit operator Result<T>(T value) => new Result<T>(value);
+    public static implicit operator Result<T>(Exception exception) => new Result<T>(exception);
+}
+```
+
+### Error model
+
+- `NexaError` record: `(string Code, string Message)` — codes are **strings**, camelCase from `GlobalErrorConsts`.
+- `NexaException` base with `Code`, `Params`, optional `WithData`.
+- Typed exceptions:
+  - `BusinessLogicException` → HTTP **400**
+  - `EntityNotFoundException` → HTTP **404**
+  - `ConflictException` → HTTP **409**
+  - `ForbiddenAccessException` → HTTP **403**
+  - `NexaUnauthorizedAccessException` → HTTP **401**
+  - Unhandled / unknown → HTTP **500** (`Title = "Internal server error"`)
+
+### Pipeline
+
+- `ExceptionHandlingBehaviour`: catches **unexpected throws** in handler pipeline → logs → wraps in `Result<TResponse>(ex)`.
+- Expected failures: **return** exception instance (implicit to `Result<T>`), do not throw.
+
+### HTTP mapping
+
+`ProblemDetails.Title` = `exception.Code`, `Detail` = `exception.Message`.
+
+## Required patterns
+
+1. Handlers return `Task<Result<TDto>>`.
+2. Business rule violations: `return new BusinessLogicException(ModuleErrorConsts.SomeError);`
+3. Missing entities: `return new EntityNotFoundException(...)` or `NexaError` overload.
+4. Auth failures in pipeline: `AuthorizationBehaviour` returns `NexaUnauthorizedAccessException` / `ForbiddenAccessException` via `Result<T>`.
+5. Endpoints use `result.ToOk()` etc.—mapping handles failure branch automatically.
+
+## Forbidden patterns
+
+- Throwing `BusinessLogicException` from handlers for expected cases.
+- Returning `Results.BadRequest("message")` strings bypassing `Result` pipeline.
+- New exception types without adding mapping in `EndpointResultsExtensions.HandleFailureResults`.
+- Using `ProblemDetails` directly in Application layer.
+- Enum-based error codes (repo uses string `NexaError.Code` only).
+
+## Good examples from repository
+
+```csharp
+// src/.../CreateCustomerCommandHandler.cs
+if (userAlreadHasCustomer)
+    return new BusinessLogicException(CustomerErrorConsts.UserAlreadyHasCustomer);
+```
+
+```csharp
+// src/Libraries/.../EndpointResultsExtensions.cs
+else if (exception is BusinessLogicException businessLogicException) {
+    var problemDetails = new ProblemDetails {
+        Status = StatusCodes.Status400BadRequest,
+        Title = businessLogicException.Code,
+        Detail = businessLogicException.Message
+    };
+    return Results.Problem(problemDetails);
+}
+```
+
+```csharp
+// tests/Nexa.Application.Tests/Extensions/ResultAssertionExtensions.cs
+result.ShoulBeFailure(typeof(BusinessLogicException), CustomerErrorConsts.UserAlreadyHasCustomer);
+```
+
+## Bad examples from repository
+
+```csharp
+// src/.../CreateKycTokenCommandHandler.cs
+return new BusinessLogicException("User should complete customer info first.");
+// Bad: magic string — add NexaError to CustomerErrorConsts
+```
+
+```csharp
+// Domain Wallet.cs — InvalidOperationException in domain (acceptable for invariant breaks)
+// Do not map these to 400 unless converted to BusinessLogicException in handler
+```
+
+## Enforcement guidance for AI generation
+
+When adding a failure path, add `public static NexaError X => new(nameof(X).ToCamelCase(), "...")` to module `*ErrorConsts` first, then return typed exception.
+
+## AI Generation Constraints
+
+**Must always:** use `Result<T>` + `NexaException` subtypes; extend `EndpointResultsExtensions` when introducing a new mapped exception type; use `*ErrorConsts` for codes.
+
+**Must never:** throw for business validation in Application handlers; return anonymous objects for errors from endpoints.
+
+**Architectural constraints:** only Infrastructure/Presentation translate to HTTP; Application stays transport-agnostic.
+
+**Naming restrictions:** exception types suffixed `Exception`; const classes `*ErrorConsts`.
+
+**Dependency restrictions:** Domain exceptions defined in `BuildingBlocks.Domain.Exceptions` or module Shared consts.
+
+**Testing expectations:** assert failures with `ShoulBeFailure` + `NexaError` code match.

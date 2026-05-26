@@ -1,0 +1,102 @@
+---
+description: Project reference and layer dependency rules for Nexa modules
+globs: "**/*.{csproj,cs}"
+alwaysApply: true
+---
+
+# Dependency Rules
+
+## Purpose
+
+Prevent architectural drift by enforcing **allowed project references** and **forbidden couplings** derived from Nexa's actual csproj graph.
+
+## Repository-specific standards
+
+### BuildingBlocks (shared kernel)
+
+| Project | May reference |
+|---------|----------------|
+| `Nexa.BuildingBlocks.Domain` | NuGet only (MediatR, Minerals.StringCases) |
+| `Nexa.BuildingBlocks.Application` | `BuildingBlocks.Domain` |
+| `Nexa.BuildingBlocks.Infrastructure` | `BuildingBlocks.Application`, `BuildingBlocks.Domain` |
+| `Vogel.BuildingBlocks.EntityFramework` | `BuildingBlocks.Domain`, EF Core |
+
+### Per-module layers (CustomerManagement exemplar)
+
+| Layer | References (from csproj) |
+|-------|---------------------------|
+| **Domain** | `BuildingBlocks.Domain`, `<Module>.Shared` |
+| **Application** | `BuildingBlocks.Application`, `BuildingBlocks.Domain`, `Vogel.BuildingBlocks.EntityFramework`, `<Module>.Domain`, `<Module>.Shared`, integration **Abstractions** only |
+| **Presentation** | `BuildingBlocks.Infrastructure`, `<Module>.Application` |
+| **Infrastructure** | `BuildingBlocks.Infrastructure`, `Vogel.BuildingBlocks.EntityFramework`, `<Module>.Application`, `<Module>.Domain`, `<Module>.Presentation` |
+
+### Host
+
+- `Nexa.Host` references module **Infrastructure** assemblies only (via `HostModuleInstaller.InstallModulesFromAssembly`).
+
+### Cross-module
+
+- Modules communicate via **Shared** contracts (`IWalletService`, integration events in `*.Shared`), **not** Domain/Infrastructure cross-references.
+
+## Required patterns
+
+1. New Application code depends on **abstractions** (`Nexa.Integrations.*.Abstractions`, `<OtherModule>.Shared.Services`).
+2. New persistence code lives in **Infrastructure** and implements interfaces declared in Domain or Application.
+3. New HTTP types live in **Presentation** and depend on Application command/query types.
+4. Use `InstallModule<T>()` / `InstallModulesFromAssembly()` extension methods for registration—do not manually new-up services in endpoints.
+
+## Forbidden patterns
+
+- `Domain` → `Application`, `Infrastructure`, or `Presentation`.
+- `Application` → `Infrastructure` or `Presentation`.
+- `Presentation` → `Infrastructure` (Presentation must not reference EF/DbContext).
+- Module A **Infrastructure** → Module B **Infrastructure**.
+- Application handlers injecting concrete Stripe/Plaid/ComplyCube types (use abstractions from `Integrations.*.Abstractions` or module interfaces).
+- Adding package references to Domain for EF, ASP.NET, MassTransit, or FastEndpoints.
+
+## Good examples from repository
+
+```xml
+<!-- Nexa.CustomerManagement.Domain.csproj -->
+<ProjectReference Include="..\..\..\Libraries\Nexa.BuildingBlocks.Domain\Nexa.BuildingBlocks.Domain.csproj" />
+<ProjectReference Include="..\Nexa.CustomerManagement.Shared\Nexa.CustomerManagement.Shared.csproj" />
+```
+
+```xml
+<!-- Nexa.CustomerManagement.Application.csproj -->
+<ProjectReference Include="..\..\..\Integrations\Nexa.Integrations.Baas.Abstractions\..." />
+<ProjectReference Include="..\Nexa.CustomerManagement.Domain\..." />
+<!-- No Infrastructure reference -->
+```
+
+## Bad examples from repository
+
+```xml
+<!-- Nexa.CustomerManagement.Infrastructure.csproj — legacy upward reference -->
+<ProjectReference Include="..\Nexa.CustomerManagement.Presentation\Nexa.CustomerManagement.Presentation.csproj" />
+```
+
+Do **not** copy this Infrastructure→Presentation reference into new modules; register endpoints via `RegisterEndpoints` without Infrastructure needing Presentation types at compile time when avoidable.
+
+```csharp
+// Application references EF concrete types heavily today — acceptable in this repo for handlers using IQueryable/repositories,
+// but do not add NEW direct DbContext usage in Application when a repository already exists.
+```
+
+## Enforcement guidance for AI generation
+
+When adding a `ProjectReference`, verify the target layer is **inward** in the dependency graph. If you need a type from another module, add or use a contract in that module's **Shared** project.
+
+## AI Generation Constraints
+
+**Must always:** add csproj references that match the table above; put integration SDKs only in Infrastructure or `src/Integrations/*`.
+
+**Must never:** create circular project references; reference another module's Domain/Infrastructure; put NuGet SDK packages in Domain.
+
+**Architectural constraints:** inward-only dependencies except Shared kernel and explicit integration abstractions.
+
+**Naming restrictions:** assembly names `Nexa.<Module>.<Layer>`.
+
+**Dependency restrictions:** Application may reference `Vogel.BuildingBlocks.EntityFramework` (existing pattern) but must not reference module Infrastructure projects.
+
+**Testing expectations:** test projects reference module Infrastructure + `Nexa.Application.Tests` shared fixtures, not Production host only.

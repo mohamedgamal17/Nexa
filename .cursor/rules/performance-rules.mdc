@@ -1,0 +1,88 @@
+---
+description: Read-query performance patterns — AsNoTracking, views, paging
+globs: "**/*.{cs}"
+alwaysApply: false
+---
+
+# Performance Rules
+
+## Purpose
+
+Apply Nexa's limited but explicit read optimizations: **view repositories with `AsNoTracking`**, **paging via `ToPaged`**, and **EF Core warning-level logging**—avoid premature micro-optimizations not present in the codebase.
+
+## Repository-specific standards
+
+- **Read paths**: prefer `IViewRepository<TView>.QueryView()` over tracking entity queries for list/detail reads.
+- **AsNoTracking**: used in `TransferRepository.QueryView()` override—dominant pattern for read views (only explicit `AsNoTracking` usage found in Infrastructure repositories).
+- **Paging**: list handlers use `ToPaged(skip, length)` which runs **two queries** (items + `CountAsync`)—acceptable repo standard; cap page size via `PagingParams` validator (`Length` ≤ 100).
+- **EF logging**: SQL logs at Warning+ in production host—reduces noise.
+- **No** compiled queries, split queries, or `AsSplitQuery` patterns in repo today.
+- **No** response caching middleware.
+- **Repository commits**: per-call `SaveChanges`—performance cost accepted; do not batch without explicit design.
+
+## Required patterns
+
+1. List endpoints/queries: accept `PagingParams` or skip/length; return `Paging<TDto>`.
+2. Read-only EF queries: override `QueryView()` with `AsNoTracking()` when exposing `IQueryable` views.
+3. Project to DTOs in LINQ `Select` on views where existing handlers do.
+4. Keep Serilog EF override at Warning unless debugging locally.
+
+## Forbidden patterns
+
+- Loading full aggregate graphs with includes for simple DTO lists when a `*View` exists.
+- Unbounded `ToListAsync()` on user list endpoints without paging.
+- `AsNoTracking` on entities you immediately update in same request.
+- N+1 lazy loading (EF lazy loading not enabled in typical config—do not enable).
+- Adding Redis/cache layers without product requirement.
+
+## Good examples from repository
+
+```csharp
+// TransferRepository.cs
+public override IQueryable<TransferView> QueryView() =>
+    DbContext.Set<TransferView>().AsNoTracking().AsQueryable();
+```
+
+```csharp
+// IQueryableExtensions.cs
+public static async Task<Paging<T>> ToPaged<T>(this IQueryable<T> query, int skip, int length) {
+    var result = await query.Skip(skip).Take(length).ToListAsync();
+    var count = await query.CountAsync();
+    return new Paging<T> { Data = result, Info = new PagingInfo { Skip = skip, Length = length, TotalCount = count } };
+}
+```
+
+```csharp
+// PagingParamasValidator — max page size 100
+RuleFor(x => x.Length).LessThanOrEqualTo(100);
+```
+
+## Bad examples from repository
+
+```csharp
+// ToPaged runs CountAsync on full query after Skip/Take materialization path — two round trips
+// Acceptable; do not replace with custom pattern unless profiling shows issue
+```
+
+```csharp
+// Multiple SaveChanges in hot consumer paths — latency from repeated transactions
+// Document when adding high-volume consumers; consider batching only with explicit transaction design
+```
+
+## Enforcement guidance for AI generation
+
+New list query: find sibling `ListUser*` handler and copy paging + view repository usage. New read model: add SQL view/entity + `QueryView()` with `AsNoTracking`.
+
+## AI Generation Constraints
+
+**Must always:** paginate user-facing lists; use view repositories for read-heavy queries; apply `AsNoTracking` in `QueryView()` overrides.
+
+**Must never:** disable EF query filters globally; return unbounded collections.
+
+**Architectural constraints:** performance patterns live in Infrastructure queries + Application handler composition.
+
+**Naming restrictions:** read types suffixed `View` where projected from DB.
+
+**Dependency restrictions:** n/a
+
+**Testing expectations:** no performance benchmarks in CI; functional tests only.

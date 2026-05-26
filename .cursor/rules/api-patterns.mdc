@@ -1,0 +1,96 @@
+---
+description: FastEndpoints, routing groups, and HTTP result mapping for Nexa APIs
+globs: "**/*.{Presentation/**,Nexa.Host/**}*.cs"
+alwaysApply: false
+---
+
+# API Patterns
+
+## Purpose
+
+Standardize HTTP exposure through **FastEndpoints** with route groups, FluentValidation at the edge, and **`Result<T>` → `IResult`** mapping—no custom JSON envelopes.
+
+## Repository-specific standards
+
+- **Framework**: FastEndpoints 5.x (`Endpoint<TRequest, TResponse>`).
+- **Routing**: `Group<TRoutingGroup>()` with prefix in `Group.Configure("user/customer", ...)`.
+- **Verb paths**: often `Post("")` under group prefix (full path = group + route).
+- **Auth**: JWT Bearer at host; authorization enforced on **request types** via `[Authorize]` + `AuthorizationBehaviour`—not on endpoint classes.
+- **Responses**: direct DTO JSON on success (`Results.Ok(value)`); failures → RFC 7807 `ProblemDetails` / `ValidationProblemDetails`.
+- **Swagger**: `SwaggerDocument` in host; groups set `Produces` for 401/403/404/500 on `CustomerRoutingGroup`.
+- **Webhooks**: `src/Nexa.Host/Endpoints/Webhooks/*`, `WebhookRoutingGroup` with `AllowAnonymous()` + signature verification in handler.
+- **Versioning**: no `/v1` prefix in route strings—do not add API versioning unless product requires it.
+
+## Required patterns
+
+1. Endpoint class per use case in `*.Presentation/Endpoints/{Area}/`.
+2. `Configure()`: HTTP verb, `Group<TRoutingGroup>()`, optional `Description` via group.
+3. `HandleAsync`:
+   - `Resolve<IValidator<TRequest>>()` → `ValidateAsync` → `ToValidationFailure()` if invalid.
+   - `_mediator.Send(req)` → `result.ToOk()` / `ToCreated()` / `ToNoContent()` → `SendResultAsync`.
+4. Request type = MediatR command/query when possible (`Endpoint<CreateCustomerCommand, CustomerDto>`).
+5. Host maps endpoints: `MapFastEndpoints(e => e.Endpoints.ShortNames = true)`.
+
+## Forbidden patterns
+
+- MVC `[ApiController]` business endpoints.
+- Manual `context.Response.StatusCode` without `EndpointResultsExtensions`.
+- Custom wrapper types `{ success, data, errors }`.
+- Returning exceptions by throwing from endpoints for business rules.
+- Putting `[Authorize]` only on endpoint without `[Authorize]` on command when other endpoints use command-level auth.
+
+## Good examples from repository
+
+```csharp
+// src/.../CustomerRoutingGroup.cs
+Configure("user/customer", ep => {
+    ep.Description(x => x.WithTags("Customers")
+        .Produces(StatusCodes.Status401Unauthorized, typeof(ProblemDetails)));
+});
+```
+
+```csharp
+// src/.../CreateCustomerEndpoint.cs
+var validationResult = await validator.ValidateAsync(req);
+if (!validationResult.IsValid) {
+    await SendResultAsync(validationResult.ToValidationFailure());
+    return;
+}
+var result = await _mediator.Send(req);
+await SendResultAsync(result.ToOk());
+```
+
+```csharp
+// src/Nexa.Host/Endpoints/Webhooks/WebHookRoutingGroup.cs
+Configure("webhooks", cfg => cfg.AllowAnonymous());
+```
+
+## Bad examples from repository
+
+```csharp
+// Endpoints that skip validation while siblings validate — inconsistent; new endpoints must validate when command has validator
+// Some endpoints call _mediator.Send without ValidateAsync — follow CreateCustomerEndpoint pattern for commands with validators
+```
+
+```csharp
+// Program.cs — permissive CORS for all origins (existing); do not widen further without security review
+.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()
+```
+
+## Enforcement guidance for AI generation
+
+Add route group `Produces` metadata when creating new groups. Use `ToCreated`/`ToCreatedAtRoute` for 201 responses matching sibling endpoints.
+
+## AI Generation Constraints
+
+**Must always:** use `EndpointResultsExtensions` for mapping; register endpoint assembly via Infrastructure installer; use `SendResultAsync`.
+
+**Must never:** add minimal API `MapGet`/`MapPost` for module features; return raw exception messages without `ProblemDetails` mapping.
+
+**Architectural constraints:** Presentation references Application + BuildingBlocks.Infrastructure only.
+
+**Naming restrictions:** `*Endpoint`, `*RoutingGroup` suffixes.
+
+**Dependency restrictions:** no DbContext in Presentation.
+
+**Testing expectations:** API behavior covered via Application handler tests; optional future FastEndpoints integration tests not present today.

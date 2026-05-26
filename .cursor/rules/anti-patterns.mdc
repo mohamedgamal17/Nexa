@@ -1,0 +1,104 @@
+---
+description: Known inconsistencies and forbidden drift patterns in Nexa
+alwaysApply: true
+---
+
+# Anti-Patterns
+
+## Purpose
+
+Document **observed inconsistencies** in Nexa and **forbid new drift**—AI must follow dominant patterns, not copy legacy mistakes.
+
+## Repository-specific standards
+
+### Dominant standard (follow this)
+
+Modular Clean Architecture + MediatR CQRS + `Result<T>` + FastEndpoints + EF repositories + FluentValidation at endpoints + `[Authorize]` on requests + integration tests with Testcontainers.
+
+### Inconsistencies (do not extend)
+
+| Issue | Where | Standard to follow instead |
+|-------|--------|----------------------------|
+| Infrastructure → Presentation project reference | All module `*.Infrastructure.csproj` | Register endpoints via `RegisterEndpoints`; avoid new compile-time upward refs |
+| CancellationToken not propagated | Handlers, repositories, integrations | Keep signature; optional pass to MediatR; do not fake full cancellation support |
+| Per-repository `SaveChanges` | `EFCoreRepository` | Assume one transaction per call; design workflows accordingly |
+| Magic-string `BusinessLogicException` messages | Some KYC/review handlers | Use `*ErrorConsts` |
+| Typos in type/folder names | `Accoounting`, `BootStrapper`, `Trasnfer`, `Faild`, `Reciver`, `Enpoint`, `Vogel` in log strings | Match existing spelling when editing; use correct spelling in **new** types |
+| Static in-memory fakes | `FakeWalletService`, Baas fakes | Prefer instance-scoped test state for new fakes |
+| Inconsistent `TestHarness.Start()` | Some consumer specs | Use `MassTransitTestFixture` pattern |
+| Sync `SaveChanges` + `.Wait()` on events | `NexaDbContext.SaveChanges()` | Use async save path only in new code |
+| `AddControllers()` unused for business API | Host | FastEndpoints only for modules |
+| No API versioning | All routes | No `/v1` unless product mandates |
+| Permissive CORS | `Program.cs` | Do not widen |
+| `IRepository` without CancellationToken | BuildingBlocks | Do not add token to interface alone |
+| Application references EF library | Application csproj | Accept existing; do not add direct `DbContext` usage |
+| Role/Policy `[Authorize]` unused | Only plain `[Authorize]` | Do not add Roles without authorization infrastructure follow-up |
+
+## Required patterns
+
+When touching inconsistent code, **converge toward dominant pattern** in the same file/module—not introduce a third style.
+
+## Forbidden patterns
+
+1. **New god services** orchestrating entire modules in one class.
+2. **Cross-module Domain references.**
+3. **Throwing business exceptions** from handlers for expected cases.
+4. **MVC controllers** for module features.
+5. **Moq-based tests** for new tests.
+6. **Raw SQL** in Application.
+7. **Duplicate validation** frameworks.
+8. **Custom API envelopes** wrapping all responses.
+9. **New static mutable singletons** holding request/user state in production.
+10. **Copy-paste** of Infrastructure→Presentation csproj reference into greenfield modules.
+
+## Good examples from repository
+
+Consistent endpoint + handler + result flow:
+
+```
+CreateCustomerEndpoint → Validate → Mediator → CreateCustomerCommandHandler → Result<CustomerDto> → ToOk
+```
+
+Centralized HTTP error mapping:
+
+```
+EndpointResultsExtensions.HandleFailureResults
+```
+
+## Bad examples from repository
+
+```csharp
+// OnboardCustomer.cs — public setter on Address breaks encapsulation
+public Address? Address { get; set; }
+// New domain entities: use private set + methods
+```
+
+```csharp
+// ModularityServiceCollectionExtensions — inverted IsAssignableFrom check (throws wrong message)
+if (moduleType.IsAssignableFrom(typeof(IModuleInstaller))) throw ...
+// Do not copy this pattern when writing reflection installers
+```
+
+```csharp
+// CustomerCreatedIntegrationEventConsumerSpecs — missing await on assertion helper
+var fakeWallet = WalletRepository.SingleOrDefaultAsync(...);
+fakeWallet.Should().NotBeNull(); // Task not awaited — bug pattern; always await async queries in tests
+```
+
+## Enforcement guidance for AI generation
+
+Before submitting code, scan for: thrown `BusinessLogicException`, missing `[Authorize]` on user commands, `DbContext` outside Infrastructure, new string error codes, static mutable test state.
+
+## AI Generation Constraints
+
+**Must always:** follow dominant patterns in `architecture.mdc`, `error-handling.mdc`, `api-patterns.mdc`; fix await/async bugs when editing nearby test code.
+
+**Must never:** replicate inconsistencies table rows in new code; introduce new architectural layers or patterns not present in BuildingBlocks.
+
+**Architectural constraints:** one module boundary per feature; Shared contracts for cross-module calls.
+
+**Naming restrictions:** do not introduce new public API with known typos (`Trasnfer`, `Enpoint`).
+
+**Dependency restrictions:** no new circular or upward references.
+
+**Testing expectations:** no `[Ignore]`; async assertions must `await` repository calls.

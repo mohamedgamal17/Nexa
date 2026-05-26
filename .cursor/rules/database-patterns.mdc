@@ -1,0 +1,100 @@
+---
+description: EF Core DbContext, repositories, domain events, and read views
+globs: "**/*.{Infrastructure/**,Vogel.BuildingBlocks.EntityFramework/**}*.cs"
+alwaysApply: false
+---
+
+# Database Patterns
+
+## Purpose
+
+Standardize persistence through **module DbContexts**, **EFCoreRepository save-per-call**, **view repositories for reads**, and **domain event publication after SaveChanges**.
+
+## Repository-specific standards
+
+- **ORM**: EF Core 8 + SQL Server (`UseSqlServer` in module EF installers).
+- **DbContext base**: `NexaDbContext<TContext>` with `IMediator` for event publish.
+- **Migrations**: applied in `IModuleBootstrapper` via `Database.MigrateAsync()` + `SemaphoreSlim` per module.
+- **Write model**: `EFCoreRepository<TEntity,TContext>` — each `InsertAsync`/`UpdateAsync`/`DeleteAsync` calls `SaveChangesAsync()` immediately.
+- **Read model**: `EFCoreViewRepository` + `IViewRepository<TView>` with `QueryView()` projection; override with `AsNoTracking()` where needed (`TransferRepository`).
+- **Queries**: LINQ `IQueryable` via `AsQuerable()` (repo spelling) or `QueryView()`.
+- **Paging**: `IQueryableExtensions.ToPaged(skip, length)` → `Paging<T>` with `PagingInfo`.
+- **Domain events**: aggregates implement `IAggregateRoot`; events collected on save; CRUD events via `EntityCreatedEvent<>` etc.
+- **Schemas**: module-specific SQL schemas in Respawn test config (e.g. `"Transactions"`).
+
+## Required patterns
+
+1. One `DbContext` per module in `Infrastructure/EntityFramework/`.
+2. Entity configurations in `EntityFramework/Configurations/` (follow existing modules).
+3. Custom repositories inherit `EFCoreRepository` or `EFCoreViewRepository` in Infrastructure.
+4. Application depends on repository **interfaces** in Domain or Application—not `DbContext` directly when a repository exists.
+5. Multi-step workflows: assume **each repository call commits** unless you introduce explicit transaction scope (not used today—design accordingly).
+
+## Forbidden patterns
+
+- Raw ADO.NET in Application handlers.
+- `DbContext` injection in Presentation or Domain.
+- Bypassing repository to call `SaveChanges` from handlers.
+- `AsTracking()` on large read lists—use `QueryView()` + `AsNoTracking()` pattern from `TransferRepository`.
+- Sharing one DbContext across modules.
+
+## Good examples from repository
+
+```csharp
+// EFCoreRepository — commit per operation
+public async Task<TEntity> InsertAsync(TEntity entity) {
+    await DbContext.Set<TEntity>().AddAsync(entity);
+    await DbContext.SaveChangesAsync();
+    return entity;
+}
+```
+
+```csharp
+// NexaDbContext — publish after save
+var result = await base.SaveChangesAsync(cancellationToken);
+await PublishDomainEvents(allEvents);
+```
+
+```csharp
+// TransferRepository — read-optimized view
+public override IQueryable<TransferView> QueryView() =>
+    DbContext.Set<TransferView>().AsNoTracking().AsQueryable();
+```
+
+```csharp
+// List queries — ToPaged
+var paging = await query.ToPaged(request.Skip, request.Length);
+```
+
+## Bad examples from repository
+
+```csharp
+// Consumer performing multiple UpdateAsync/InsertAsync — multiple transactions, partial failure risk
+// src/Modules/Accoounting/.../TransferNetworkFundsIntegrationEventConsumer.cs
+await _walletRepository.UpdateAsync(senderWallet);
+await _walletRepository.UpdateAsync(reciverWallet);
+await _ledgerEntryRepository.InsertAsync(...);
+// New multi-entity workflows: be aware of per-call SaveChanges; document or use single aggregate update when possible
+```
+
+```csharp
+// IRepository typo: AsQuerable — match spelling when implementing interfaces
+```
+
+## Enforcement guidance for AI generation
+
+Add entities to module DbContext `DbSet<>`, create migration via EF tools in Infrastructure project. Register `DbContext` and repositories in module installer.
+
+## AI Generation Constraints
+
+**Must always:** inherit `NexaDbContext`; use module repository base classes; publish domain events via aggregate `AppendEvent` pattern.
+
+**Must never:** add second ORM; call `SaveChanges` from Application; query another module's tables directly.
+
+**Architectural constraints:** transaction boundary = one repository mutating call unless explicit `IDbContextTransaction` added in future.
+
+**Naming restrictions:** `*DbContext`, `*Repository`, `*View` for read models.
+
+**Dependency restrictions:** EF packages only in Infrastructure + Vogel.BuildingBlocks.EntityFramework.
+
+**Testing expectations:** Testcontainers SQL Server + Respawn reset per module fixture schema.

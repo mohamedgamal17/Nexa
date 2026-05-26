@@ -1,0 +1,94 @@
+---
+description: C# coding style, DI, Result pattern, and file structure for Nexa
+globs: "**/*.cs"
+alwaysApply: false
+---
+
+# Coding Style
+
+## Purpose
+
+Align generated C# with Nexa's dominant patterns: nullable-enabled projects, constructor injection, `Result<T>` returns, and layer-appropriate responsibilities.
+
+## Repository-specific standards
+
+- **SDK**: `net8.0`, `ImplicitUsings` enable, `Nullable` enable on all module projects.
+- **DI**: Constructor injection only; register in `IModuleInstaller` / `IServiceInstaller` implementations.
+- **Host DI**: Autofac service provider factory in `Program.cs` (`UseServiceProviderFactory(new AutofacServiceProviderFactory())`).
+- **Handlers**: `async Task<Result<T>> Handle(..., CancellationToken cancellationToken)`.
+- **Failures**: return `new BusinessLogicException(CustomerErrorConsts.X)` or implicit conversion via `Result<T>`—do not throw for expected business failures.
+- **Success**: return DTO/value directly (implicit conversion to `Result<T>`).
+- **Domain invariants**: `Guard.Against.*` (Ardalis) in domain methods; `InvalidOperationException` for illegal state transitions on aggregates.
+- **Mapping**: dedicated `*ResponseFactory` / `PrepareDto` methods—not AutoMapper in Application layer.
+- **File layout**: feature folders under Application (`Customers/Commands/CreateCustomer/`).
+
+## Required patterns
+
+1. Primary constructor or explicit constructor with private readonly fields for dependencies.
+2. Application handlers implement `IApplicationRequestHandler<TRequest, TResponse>`.
+3. Use `ISecurityContext` for current user in handlers—not `HttpContext` in Application.
+4. Keep endpoints thin: validate → `Mediator.Send` → `result.ToOk()` / `ToCreated()` → `SendResultAsync`.
+5. Use `GlobalErrorConsts` / module `*ErrorConsts` with `NexaError` for coded failures.
+
+## Forbidden patterns
+
+- Throwing `BusinessLogicException` for control flow in Presentation (return via MediatR `Result` only).
+- Service locator (`Resolve` except FastEndpoints `Resolve<IValidator<T>>()` in endpoints).
+- Static mutable state in production code (tests use static in-memory fakes—do not add new production static caches).
+- `ConfigureAwait(false)` (not used anywhere in repo—do not introduce).
+- Blocking async: `.Wait()` / `.Result` in production (see `NexaDbContext.SaveChanges` sync path—do not extend).
+
+## Good examples from repository
+
+```csharp
+// Handler — src/.../CreateCustomerCommandHandler.cs
+public async Task<Result<CustomerDto>> Handle(CreateCustomerCommand request, CancellationToken cancellationToken)
+{
+    if (userAlreadHasCustomer)
+        return new BusinessLogicException(CustomerErrorConsts.UserAlreadyHasCustomer);
+    // ...
+    return await _customerResponseFactory.PrepareDto(result);
+}
+```
+
+```csharp
+// Domain — src/Modules/Accoounting/.../Wallet.cs
+public void Reserve(decimal amount)
+{
+    Guard.Against.NegativeOrZero(amount);
+    if (Balance < amount)
+        throw new InvalidOperationException("Insufficient balance to reserved");
+}
+```
+
+## Bad examples from repository
+
+```csharp
+// src/.../CreateKycTokenCommandHandler.cs — ad-hoc string errors (inconsistent)
+return new Result<TokenDto>(new BusinessLogicException("User should complete customer info first."));
+// Prefer CustomerErrorConsts / module error const
+```
+
+```csharp
+// tests/Nexa.Application.Tests/TestFixture.cs — blocking in ctor (test-only)
+SetupAsync(services, Configuration).Wait();
+// Do not replicate in production startup
+```
+
+## Enforcement guidance for AI generation
+
+Match the nearest handler in the same module for structure (fields, early returns, repository calls). Prefer `return new XException(errorConst)` over `return new Result<T>(new XException(...))` when implicit conversion applies.
+
+## AI Generation Constraints
+
+**Must always:** enable nullable reference types; use `Result<T>` on MediatR handlers; inject dependencies via constructor; place new handlers under `Application/{Feature}/Commands|Queries/{Name}/`.
+
+**Must never:** add AutoMapper or new global exception middleware bypassing `EndpointResultsExtensions`; use `HttpContext` in Application layer.
+
+**Architectural constraints:** Presentation maps HTTP; Application orchestrates; Domain enforces invariants.
+
+**Naming restrictions:** see `naming-conventions.mdc`.
+
+**Dependency restrictions:** Application must not reference concrete integration implementations.
+
+**Testing expectations:** mirror handler signatures including `CancellationToken` parameter even if unused.

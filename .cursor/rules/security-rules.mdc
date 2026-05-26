@@ -1,0 +1,106 @@
+---
+description: JWT auth, Authorize on requests, webhooks, and security context
+globs: "**/*.{cs}"
+alwaysApply: true
+---
+
+# Security Rules
+
+## Purpose
+
+Enforce authentication and authorization the Nexa way: **JWT at host**, **`[Authorize]` on MediatR requests**, **`ISecurityContext` in handlers**, and **signature-verified anonymous webhooks**.
+
+## Repository-specific standards
+
+### Authentication
+
+- JWT Bearer default scheme in `HostModuleInstaller`.
+- Authority/Audience from config: `IdentityProvider:Authority`, `IdentityProvider:Audience`.
+- Pipeline: `UseAuthentication()` → `UseAuthorization()` before FastEndpoints.
+
+### Authorization
+
+- **Request-level** `[Authorize]` on commands/queries (no Roles/Policy attributes in repo today—all plain `[Authorize]`).
+- `AuthorizationBehaviour` checks `ISecurityContext.IsUserAuthenticated`, optional roles/policies if attributes added later.
+- Failures: `NexaUnauthorizedAccessException` (401), `ForbiddenAccessException` (403) via `Result<T>`.
+- `SecurityContext` reads `ClaimTypes.NameIdentifier`, `Name`, `Role` from `HttpContext.User`.
+
+### User-scoped data
+
+- Handlers use `_securityContext.User!.Id` for current user—not client-supplied user id without verification.
+
+### Webhooks
+
+- Route group `webhooks` with `AllowAnonymous()`.
+- **Stripe**: verify `Stripe-Signature` via `IBaasWebHookService` before processing; `SendUnauthorizedAsync` if invalid.
+- **ComplyCube**: require `complycube-signature` header; verify via `IKYCProvider.VerifiyWebHookSignature`.
+
+### CORS (host)
+
+- Development-style permissive CORS in `Program.cs`—do not loosen further without review.
+
+## Required patterns
+
+1. Add `[Authorize]` to every user-facing command/query that must not run anonymously.
+2. Leave onboarding/public commands without `[Authorize]` only when matching existing public endpoints.
+3. Webhook endpoints: verify signature before publishing/consuming; never trust body alone.
+4. Use `ApplicationAuthorizationService` for policy checks when policies are introduced.
+5. Tests: `FakeAuthenticationService.Login()` + `FakeSecurityContext` replace production security.
+
+## Forbidden patterns
+
+- Authorization checks only in endpoints (must be on request for pipeline behaviour).
+- Trusting `userId` from route/body without matching `ISecurityContext`.
+- Skipping webhook signature verification.
+- Storing secrets in source code.
+- New anonymous user APIs under `user/*` routes without explicit product approval.
+
+## Good examples from repository
+
+```csharp
+// src/.../CreateCustomerCommand.cs
+[Authorize]
+public class CreateCustomerCommand : ICommand<CustomerDto> { }
+```
+
+```csharp
+// src/Libraries/.../AuthorizationBehaviour.cs
+if (!_securityContext.IsUserAuthenticated)
+    return new Result<TResponse>(new NexaUnauthorizedAccessException(GlobalErrorConsts.UnauthorizedAccess));
+```
+
+```csharp
+// src/Nexa.Host/Endpoints/Webhooks/StripeWebhookEndpoint.cs
+var isValid = await _baasWebhookService.VerifiySignature(signature, json);
+if (isValid) { /* process */ } else { await SendUnauthorizedAsync(); }
+```
+
+## Bad examples from repository
+
+```csharp
+// Program.cs — AllowAnyOrigin CORS (existing risk for browser clients)
+// Do not add credentials-bearing CORS without tightening origin list
+```
+
+```csharp
+// Tests — FakeAuthenticationService allows arbitrary Login(id, username, roles)
+// Good for tests only; never use pattern in production auth
+```
+
+## Enforcement guidance for AI generation
+
+If adding a query under `user/` prefix, copy `[Authorize]` from sibling queries in same folder. Webhooks go only under `src/Nexa.Host/Endpoints/Webhooks/`.
+
+## AI Generation Constraints
+
+**Must always:** put `[Authorize]` on protected commands/queries; read user id from `ISecurityContext`; verify webhook signatures.
+
+**Must never:** disable auth middleware for module routes; expose admin operations without authorization attributes.
+
+**Architectural constraints:** security enforcement in MediatR pipeline + host middleware; Application uses abstractions only.
+
+**Naming restrictions:** webhook groups under `Webhooks`; config keys `IdentityProvider:*`, `RabbitMq:*`.
+
+**Dependency restrictions:** Application references `Microsoft.AspNetCore.Authorization` for `[Authorize]` attribute only.
+
+**Testing expectations:** unauthorized tests call `Mediator.Send` without `Login()` and assert `NexaUnauthorizedAccessException`.

@@ -1,0 +1,96 @@
+---
+description: Serilog host logging and MediatR request logging behaviour
+globs: "**/*.{cs}"
+alwaysApply: false
+---
+
+# Logging Rules
+
+## Purpose
+
+Align logging with **Serilog at the host** and **Microsoft.Extensions.Logging in MediatR behaviours**—no custom logging frameworks or PII-heavy info logs in hot paths.
+
+## Repository-specific standards
+
+### Production host (`Nexa.Host`)
+
+- **Serilog** configured in `Program.cs` before `WebApplication.CreateBuilder`.
+- **Minimum level**: Debug in DEBUG builds, Information otherwise.
+- **Overrides**: `Microsoft` → Information; `Microsoft.EntityFrameworkCore` → Warning.
+- **Sink**: async console only (`.WriteTo.Async(c => c.Console())`).
+- **Enrichment**: `FromLogContext()`.
+- **Host**: `.UseSerilog()` on `IHostBuilder`.
+
+### Application pipeline
+
+- `LoggingBehaviour<TRequest>`: `IRequestPreProcessor` — `LogDebug` with request name + `{@Request}` when Debug enabled.
+- `ExceptionHandlingBehaviour`: `LogError` for unhandled exceptions with request name + `{@Request}`.
+
+### Webhooks
+
+- Stripe/ComplyCube endpoints: `LogDebug` for received event type and body (`{@event}`)—treat as sensitive in production reviews.
+
+### Tests
+
+- `TestOutputLogger` / `TestOutputLoggerFactory` writes to NUnit output—not used in production.
+
+## Required patterns
+
+1. Inject `ILogger<T>` for classes that log (endpoints, consumers, behaviours).
+2. Use structured templates: `_logger.LogDebug("... {Name} {@Request}", requestName, request)`.
+3. Check `IsEnabled(LogLevel.Debug)` before expensive debug formatting when not using built-in overload.
+4. Log unhandled exceptions only in `ExceptionHandlingBehaviour`—do not duplicate error logging in handlers for thrown exceptions.
+
+## Forbidden patterns
+
+- `Console.WriteLine` in Application/Infrastructure.
+- Serilog direct `Log.Information` in module code (use `ILogger<T>` except host `Program.cs` bootstrap).
+- Logging expected business failures as Error (return `Result` without log spam).
+- File/database Serilog sinks without ops approval.
+- Logging full JWT, webhook secrets, or card/bank credentials.
+
+## Good examples from repository
+
+```csharp
+// src/Nexa.Host/Program.cs
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+    .Enrich.FromLogContext()
+    .WriteTo.Async(c => c.Console())
+    .CreateLogger();
+```
+
+```csharp
+// src/Libraries/.../LoggingBehaviour.cs
+_logger.LogDebug("Processing Vogel Application Request: {Name}  {@Request}", requestName, request);
+```
+
+```csharp
+// src/Nexa.Host/Endpoints/Webhooks/StripeWebhookEndpoint.cs
+_logger.LogDebug("Recived stripe webhook event ({eventType}).\n body : {@event}", stripeEvent.Type, stripeEvent);
+```
+
+## Bad examples from repository
+
+```csharp
+// ExceptionHandlingBehaviour message says "Vogel Application Request" — legacy naming; new logs should say "Nexa" when touching strings
+_logger.LogError(ex, "Vogel Application Request: Unhandled Exception for Request {Name} {@Request}", ...);
+```
+
+## Enforcement guidance for AI generation
+
+Use Debug for request payloads in behaviours; use Information sparingly; Error only for unexpected exceptions.
+
+## AI Generation Constraints
+
+**Must always:** use `ILogger<T>`; follow Serilog host config when changing startup; register `LoggingBehaviour` via `RegisterMediatRCommonPibelineBehaviors`.
+
+**Must never:** add new global logging providers in modules; log secrets or full webhook bodies at Information level in new code.
+
+**Architectural constraints:** logging cross-cutting in behaviours; feature logs in handlers/consumers/endpoints only when needed.
+
+**Naming restrictions:** n/a
+
+**Dependency restrictions:** Application behaviours must not reference Serilog packages directly.
+
+**Testing expectations:** tests use `TestOutputLogger` via `ApplicationTestModuleInstaller`.

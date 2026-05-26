@@ -1,0 +1,93 @@
+---
+description: FluentValidation, error codes, and endpoint validation flow
+globs: "**/*.{cs}"
+alwaysApply: false
+---
+
+# Validation Rules
+
+## Purpose
+
+Keep input validation **FluentValidation-based**, with **error codes from `GlobalErrorConsts` / module consts**, executed at the **endpoint** before MediatR—not duplicated inconsistently in handlers.
+
+## Repository-specific standards
+
+- **Library**: FluentValidation 12.x (`AbstractValidator<T>`).
+- **Placement**: validators as nested classes in command files or sibling `*Validator` classes in Application.
+- **Rules**: `.WithErrorCode(...)` + `.WithMessage(...)` pairing `NexaError.Code` and `.Message`.
+- **Custom rules**: module `FluentValidationExtensions` (e.g. `IsValidPhoneNumber`, `IsValidCountryCode`, `IsValidImage`) using `RuleBuilder.Custom` + `ValidationFailure` with `ErrorCode`.
+- **Paging**: inherit `PagingParams` with `PagingParamasValidator<T>` in BuildingBlocks.
+- **Endpoint flow**: resolve validator → `ValidateAsync(req)` → `ToValidationFailure()` → return before `Mediator.Send`.
+- **Handler**: does **not** re-validate same fields unless domain-level checks (existence, state).
+
+## Required patterns
+
+1. For every command exposed on API with input constraints, provide `IValidator<T>` registered via `FluentValidation.DependencyInjectionExtensions` in Infrastructure installer.
+2. Use `GlobalErrorConsts.Required`, `MaxLength`, `MinLength`, etc. for common rules.
+3. Use module `*TableConstants` / `*Consts` for length limits in validation messages.
+4. Format messages with `string.Format(GlobalErrorConsts.MaxLength.Message, length)`.
+5. Nested models: `.SetValidator(new AddressModelValidator())`.
+
+## Forbidden patterns
+
+- DataAnnotations `[Required]` on commands as primary validation (repo uses FluentValidation).
+- Validation only inside handlers without endpoint validation for public APIs.
+- Raw property names as error codes (must use `ErrorCode` from consts).
+- Returning `Result` failure for simple field validation (use `ValidationProblemDetails` at endpoint).
+
+## Good examples from repository
+
+```csharp
+// src/.../CreateCustomerCommand.cs
+RuleFor(x => x.EmailAddress)
+    .NotEmpty()
+    .WithErrorCode(GlobalErrorConsts.Required.Code)
+    .WithMessage(GlobalErrorConsts.Required.Message)
+    .EmailAddress()
+    .WithErrorCode(GlobalErrorConsts.InvalidEmailAddress.Code);
+```
+
+```csharp
+// src/.../FluentValidationExtensions.cs
+context.AddFailure(new ValidationFailure(context.PropertyPath, GlobalErrorConsts.Required.Message) {
+    ErrorCode = GlobalErrorConsts.Required.Code
+});
+```
+
+```csharp
+// src/.../CreateCustomerEndpoint.cs
+var validator = Resolve<IValidator<CreateCustomerCommand>>();
+var validationResult = await validator.ValidateAsync(req);
+if (!validationResult.IsValid)
+    await SendResultAsync(validationResult.ToValidationFailure());
+```
+
+## Bad examples from repository
+
+```csharp
+// CreateCustomerCommandValidator — private IsValidPhoneNumber never wired to RuleFor (dead code)
+// Do not leave unused validation helpers; use .IsValidPhoneNumber() extension instead
+```
+
+```csharp
+// FluentValidationExtensions — wrong ErrorCode on phone min length branch (uses MaxLength.Code)
+// When adding rules, verify ErrorCode matches rule semantics
+```
+
+## Enforcement guidance for AI generation
+
+Copy rule style from `CreateCustomerCommandValidator` in the same module. Register validators in Infrastructure `Install` alongside MediatR.
+
+## AI Generation Constraints
+
+**Must always:** pair `WithErrorCode` + `WithMessage` from `NexaError`; validate at endpoint before MediatR; use shared extensions for phone/country/file rules in CustomerManagement.
+
+**Must never:** invent new validation frameworks; skip validator registration in DI.
+
+**Architectural constraints:** validators live in Application; HTTP conversion in `EndpointResultsExtensions.ToValidationFailure`.
+
+**Naming restrictions:** `{Request}Validator` class name.
+
+**Dependency restrictions:** FluentValidation in Application; DI extensions package in Infrastructure.
+
+**Testing expectations:** invalid input tests may target handler only if endpoint validation duplicated—prefer documenting valid command construction in tests (Bogus).

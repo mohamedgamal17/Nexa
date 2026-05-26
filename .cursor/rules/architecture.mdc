@@ -1,0 +1,104 @@
+---
+description: Nexa modular monolith architecture, layering, and composition roots
+alwaysApply: true
+---
+
+# Architecture
+
+## Purpose
+
+Enforce Nexa's **modular Clean Architecture + DDD + CQRS** layout so new code stays inside bounded contexts, respects layer boundaries, and wires through the existing host/module composition model.
+
+## Repository-specific standards
+
+- **Runtime**: .NET 8 (`net8.0`), single API host at `src/Nexa.Host`.
+- **Modules** (bounded contexts) under `src/Modules/<ModuleName>/`:
+  - `Nexa.<Module>.Domain`
+  - `Nexa.<Module>.Application`
+  - `Nexa.<Module>.Infrastructure`
+  - `Nexa.<Module>.Presentation`
+  - `Nexa.<Module>.Shared` (DTOs, consts, cross-module contracts)
+- **Shared kernel**: `src/Libraries/Nexa.BuildingBlocks.*` + `src/Libraries/Vogel.BuildingBlocks.EntityFramework`.
+- **Integrations**: `src/Integrations/*` (Stripe, Plaid, abstractions).
+- **Composition**: `Program.cs` → `HostModuleInstaller` → `InstallModulesFromAssembly` → per-module `IModuleInstaller` + `IModuleBootstrapper` (EF migrations).
+- **API surface**: FastEndpoints in `*.Presentation` (not MVC controllers for business APIs).
+- **Use cases**: MediatR commands/queries (`ICommand<T>`, `IQuery<T>`) with handlers returning `Result<T>`.
+- **Async integration**: MassTransit consumers in `*.Application` assemblies; RabbitMQ in production, in-memory harness in tests.
+
+Dominant pattern: **modular monolith** with **layered projects per module**, not microservices and not pure vertical-slice folders at repo root.
+
+## Required patterns
+
+1. Place new features in the correct **module** and **layer** project.
+2. Register module services via `IModuleInstaller` in `*.Infrastructure` (parameterless constructor, `Install(IServiceCollection, IConfiguration)`).
+3. Register EF migrations bootstrapping via `IModuleBootstrapper` when adding a new DbContext.
+4. Register FastEndpoints assemblies through `RegisterEndpoints(assembly)` / `EndpointAssemblyRegistery` from Infrastructure installers.
+5. Keep domain logic in **Domain** entities/aggregates; orchestration in **Application** handlers; persistence in **Infrastructure**; HTTP in **Presentation**.
+6. Cross-module communication via **Shared** DTOs/services/events or integration messages—not direct Infrastructure-to-Infrastructure references across modules.
+
+## Forbidden patterns
+
+- Adding business logic to `Nexa.Host` except webhooks/host-only concerns.
+- New MVC `Controller` classes for module APIs (host registers `AddControllers()` but endpoints are FastEndpoints).
+- Putting EF `DbContext`, repositories, or external SDK clients in Domain or Presentation.
+- Creating a new top-level architecture (minimal APIs only, raw SQL in handlers, service locator) without matching existing BuildingBlocks abstractions.
+- Cross-module **Domain** project references.
+
+## Good examples from repository
+
+Host composition and module bootstrap:
+
+```csharp
+// src/Nexa.Host/Program.cs
+builder.InstallModule<HostModuleInstaller>();
+await app.RunModulesBootstrapperAsync();
+app.UseEndpoints(endpoint => endpoint.MapFastEndpoints(e => e.Endpoints.ShortNames = true));
+```
+
+Module installer contract:
+
+```csharp
+// src/Libraries/Nexa.BuildingBlocks.Infrastructure/Modularity/IModuleInstaller.cs
+public interface IModuleInstaller
+{
+    void Install(IServiceCollection services, IConfiguration configuration);
+}
+```
+
+EF migration bootstrap per module:
+
+```csharp
+// src/Modules/CustomerManagement/Nex.CustomerManagement.Infrastructure/CustomerManagementModuleBootStrapper.cs
+await dbContext.Database.MigrateAsync();
+```
+
+## Bad examples from repository
+
+- **Inconsistent module folder name**: `src/Modules/Accoounting/` (typo)—do not introduce new misspelled module roots; follow existing names when extending that module.
+- **Infrastructure references Presentation** (all module Infrastructure csproj files reference Presentation)—treat as legacy wiring; do not add *more* upward/circular dependencies.
+
+## Enforcement guidance for AI generation
+
+Before adding files, decide: **which module**, **which layer**, **which installer** registers it. Default request path: `Presentation Endpoint` → `Application Command/Query` → `Infrastructure Repository` → `Domain Entity`. For background work, use MassTransit consumer in Application + Shared integration event types.
+
+## AI Generation Constraints
+
+**Must always:**
+- Scaffold new bounded-context features inside `src/Modules/<Module>/` with Domain/Application/Infrastructure/Presentation/Shared split.
+- Use `IModuleInstaller` / `IModuleBootstrapper` for DI and DB startup.
+- Use MediatR + `Result<T>` for application workflows.
+- Use FastEndpoints for HTTP endpoints in Presentation.
+
+**Must never:**
+- Add frontend or alternate API stacks in this repo (no React/Angular in scope).
+- Reference another module's Domain or Infrastructure project directly.
+- Bypass BuildingBlocks (`Result`, `NexaException`, pipeline behaviours) with ad-hoc response types.
+- Put composition/DI registration only in `Program.cs` when a module installer exists.
+
+**Architectural constraints:** dependency flow Host → Infrastructure → Application → Domain; Shared is referenced by Application/Domain; Integrations implement abstractions consumed by Application.
+
+**Naming restrictions:** projects `Nexa.<Module>.<Layer>`; installers `*ModuleInstaller`, bootstrappers `*ModuleBootStrapper` (match existing spelling).
+
+**Dependency restrictions:** Domain has no EF/FastEndpoints/MassTransit package references beyond what BuildingBlocks.Domain already uses.
+
+**Testing expectations:** new Application handlers/consumers get NUnit tests under `tests/Modules/<Module>/*.Application.Tests/`.

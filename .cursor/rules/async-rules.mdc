@@ -1,0 +1,103 @@
+---
+description: async/await and CancellationToken conventions in Nexa
+globs: "**/*.cs"
+alwaysApply: false
+---
+
+# Async Rules
+
+## Purpose
+
+Match Nexa's **async-all-the-way I/O** style while acknowledging **CancellationToken is present in signatures but rarely propagated** to repositories and external SDKs.
+
+## Repository-specific standards
+
+- Handlers/endpoints: `async Task` + `await` on I/O (EF, MediatR, HTTP streams).
+- **No** `ConfigureAwait(false)` anywhere—do not add.
+- **CancellationToken** on MediatR `Handle`, FastEndpoints `HandleAsync`, pipeline behaviours—often **unused** downstream.
+- **IRepository** methods: **no** `CancellationToken` parameter.
+- **EFCoreRepository**: calls `SaveChangesAsync()` without passing token; `AnyAsync(expression)` without token.
+- **NexaDbContext.SaveChangesAsync**: accepts token and passes to `base.SaveChangesAsync(cancellationToken)`—only DbContext layer honors it.
+- Integrations: interfaces may declare `CancellationToken cancellationToken = default` but Stripe/Plaid implementations often ignore it.
+- Tests: `Task.FromResult` in fakes; no cancellation testing.
+
+## Required patterns
+
+1. Use `async Task<Result<T>>` for handlers; `async Task` for endpoints.
+2. Accept `CancellationToken cancellationToken` on handler signatures (MediatR contract).
+3. Accept `CancellationToken ct` on `HandleAsync` in endpoints.
+4. Await EF and MediatR calls directly—no `.Result` / `.Wait()` in production paths.
+5. Pipeline behaviours that only log: `return Task.CompletedTask` (sync completion OK).
+
+## Forbidden patterns
+
+- `.Wait()` / `.GetAwaiter().GetResult()` in production (except legacy `NexaDbContext.SaveChanges()` sync publishing—do not extend).
+- `async void` except event handlers (none in repo pattern).
+- `ConfigureAwait(false)`.
+- Blocking thread pool in constructors (see test `TestFixture`—test only).
+
+### If improving cancellation (optional refactor only)
+
+- Do not partially add tokens to some repository methods only—out of scope for new features unless explicitly refactoring; match surrounding method.
+
+## Good examples from repository
+
+```csharp
+// Handler signature — standard across modules
+public async Task<Result<CustomerDto>> Handle(CreateCustomerCommand request, CancellationToken cancellationToken)
+{
+    await _customerRepository.InsertAsync(customer);
+    return await _customerResponseFactory.PrepareDto(result);
+}
+```
+
+```csharp
+// NexaDbContext — propagates token to EF save
+var result = await base.SaveChangesAsync(cancellationToken);
+await PublishDomainEvents(allEvents);
+```
+
+```csharp
+// LoggingBehaviour — no async work
+public Task Process(TRequest request, CancellationToken cancellationToken) => Task.CompletedTask;
+```
+
+## Bad examples from repository
+
+```csharp
+// NexaDbContext.SaveChanges() sync — blocks on PublishDomainEvents
+PublishDomainEvents(allEvents).Wait();
+// Do not add new .Wait() calls
+```
+
+```csharp
+// ExceptionHandlingBehaviour — does not pass cancellationToken to next()
+return await next();
+// Existing; do not assume cancellation is honored in pipeline
+```
+
+```csharp
+// Endpoint — ct unused
+public override async Task HandleAsync(CreateCustomerCommand req, CancellationToken ct)
+{
+    var result = await _mediator.Send(req); // no ct passed
+}
+```
+
+## Enforcement guidance for AI generation
+
+New code: include `CancellationToken` on signatures for consistency; passing to `_mediator.Send(req, ct)` is acceptable but not required to match repo. Do not add token parameters to `IRepository` without a solution-wide change.
+
+## AI Generation Constraints
+
+**Must always:** use async I/O methods; include cancellation token on handler/endpoint signatures.
+
+**Must never:** introduce `ConfigureAwait`; block on async in Application/Infrastructure/Presentation.
+
+**Architectural constraints:** sync domain logic stays synchronous; I/O at boundaries is async.
+
+**Naming restrictions:** no `Async` suffix on repository interface methods (existing: `InsertAsync` is the method name pattern).
+
+**Dependency restrictions:** n/a
+
+**Testing expectations:** fakes may use `Task.FromResult`; no cancellation assertions required.

@@ -1,0 +1,107 @@
+---
+description: NUnit integration tests, Testcontainers, fakes, and MassTransit harness
+globs: "tests/**/*.cs"
+alwaysApply: false
+---
+
+# Testing Strategy
+
+## Purpose
+
+Match Nexa's **integration-style component tests** (real DI, real EF against Testcontainers SQL, fake external providers)—not isolated unit tests with Moq for every dependency.
+
+## Repository-specific standards
+
+- **Framework**: NUnit + FluentAssertions.
+- **Shared base**: `Nexa.Application.Tests.TestFixture` — Autofac + `InstallModule`, `Mediator`, `FakeAuthenticationService`, `WithScopeAsync`.
+- **Module fixtures**: `{Module}TestFixture` sets connection string from `MsSqlServerContainerFixture`, installs `{Module}TestModuleInstaller`, runs `RunModulesBootstrapperAsync`, **Respawn** DB reset.
+- **Feature fixtures**: `{Feature}TestFixture` extends module fixture with helper methods (`CreateCustomerAsync`, `CreateNetworkTransferAsync`).
+- **External deps**: **Fakes** in `tests/**/Fakers/` or `tests/**/Providers/**` registered in test module installers—**not Moq/Substitute** (none in repo).
+- **Messaging**: `AddMassTransitTestHarness` + `ITestHarness`; assert `Consumed.Any<T>()` / `Published.Any<T>()`.
+- **Naming**: test methods `Should_*`; consumer specs class `When_{event}_consumed`.
+- **Assertions**: `ResultAssertionExtensions.ShouldBeSuccess` / `ShoulBeFailure`; domain `Assert*` extension methods per module.
+- **Data generation**: Bogus `Faker` / `{Entity}Faker`.
+- **CI**: `.github/workflows/dotnet.yml` runs `dotnet test` on ubuntu with SQL connection string env (tests also use Testcontainers locally).
+
+## Required patterns
+
+1. New handler tests: inherit appropriate `*TestFixture`, call `AuthenticationService.Login()` when command has `[Authorize]`.
+2. Use `await Mediator.Send(command)` for application tests.
+3. Use `WithScopeAsync` to resolve scoped services (repositories) in helpers.
+4. Consumer tests: `await TestHarness.Start()` before publish when following `MassTransitTestFixture` / consumer specs that start harness; assert consumed/published messages.
+5. Register fakes in `*TestModuleInstaller` via `.Replace<ISecurityContext, FakeSecurityContext>()` and transient fake services.
+6. Reset DB via fixture `ResetSqlDb` — tests should use unique user ids or rely on Respawn between fixture runs.
+
+## Forbidden patterns
+
+- Moq/NSubstitute for internal services (use hand-written fakes).
+- In-memory EF provider instead of SQL Testcontainers for new module tests (match existing modules).
+- Static mutable fake stores **shared across parallel tests** without unique keys—existing `FakeWalletService` uses static list (fragile); new fakes prefer instance state or per-test ids.
+- Calling production RabbitMQ from tests.
+- `[Ignore]` or skipping tests without justification.
+
+## Good examples from repository
+
+```csharp
+// tests/.../CreateCustomerCommandHandlerTests.cs
+AuthenticationService.Login();
+var result = await Mediator.Send(command);
+result.ShouldBeSuccess();
+Assert.That(await TestHarness.Published.Any<CustomerCreatedIntegrationEvent>());
+```
+
+```csharp
+// tests/.../TransactionsTestFixture.cs
+Configuration["ConnectionStrings:Default"] = MsSqlServerContainerFixture.ConnectionString;
+await services.RunModulesBootstrapperAsync();
+await ResetSqlDb(services);
+```
+
+```csharp
+// tests/.../TransactionsTestModuleInstaller.cs
+services.AddMassTransitTestHarness(busRegisterConfig => {
+    busRegisterConfig.UsingInMemory((context, cfg) => cfg.ConfigureEndpoints(context));
+});
+services.AddTransient<IWalletService, FakeWalletService>();
+```
+
+```csharp
+// tests/Nexa.Application.Tests/Extensions/ResultAssertionExtensions.cs
+result.ShoulBeFailure(typeof(NexaUnauthorizedAccessException), GlobalErrorConsts.UnauthorizedAccess);
+```
+
+## Bad examples from repository
+
+```csharp
+// FakeWalletService — static shared state
+private static List<WalletDto> _inMemoryWalletDb = new();
+// Do not add new static collections; use instance fields or per-test seed ids
+```
+
+```csharp
+// When_customer_created_integration_event_consumed — missing TestHarness.Start()
+await TestHarness.Bus.Publish(@event);
+// Inconsistent harness lifecycle; new consumer tests should follow MassTransitTestFixture.Start/Stop pattern
+```
+
+```csharp
+// TestFixture ctor — .Wait() on async setup (acceptable in test base only)
+```
+
+## Enforcement guidance for AI generation
+
+For each new command handler, add tests for: success path, unauthorized (if `[Authorize]`), primary business failure. For consumers, add `When_*_consumed` spec with harness assertions.
+
+## AI Generation Constraints
+
+**Must always:** use NUnit + FluentAssertions; extend module `TestFixture`; fake external integrations; use Respawn + Testcontainers for DB tests.
+
+**Must never:** introduce xUnit unless migrating whole repo; mock with Moq; depend on manual local SQL without container fixture.
+
+**Architectural constraints:** tests reference Application + Infrastructure installers, not Host.
+
+**Naming restrictions:** `*Tests`, `*Specs`, `Should_*`, `When_*`.
+
+**Dependency restrictions:** test projects reference `Nexa.Application.Tests` shared helpers.
+
+**Testing expectations:** cover auth failure + one business rule failure + happy path minimum for handlers; consumer tests assert message published/consumed.
